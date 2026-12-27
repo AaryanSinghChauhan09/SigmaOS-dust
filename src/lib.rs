@@ -1,445 +1,336 @@
-//! dust — SigmaOS dust component
+//! dust — disk usage analyzer for SigmaOS (du/dust-style).
 //!
-//! Part of the SigmaOS multi-repository component ecosystem. This crate
-//! declares its interface in `COMPONENT.toml` (`provides` / `depends_on`).
+//! Scans directories, aggregates sizes (allocated blocks by default,
+//! apparent size with `--apparent`), and renders a sorted tree with
+//! percentages — the "where did my disk go" tool that complements
+//! SigmaOS-system-cleaner's junk scanner.
+//!
+//! Symlinks are never followed; unreadable entries are skipped.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-/// Errors raised by this component.
-#[derive(Debug, thiserror::Error)]
-pub enum ComponentError {
-    /// The requested operation is not supported by this component yet.
-    #[error("unsupported operation: {0}")]
-    Unsupported(&'static str),
-    /// A component with this name is already registered.
-    #[error("duplicate component: {0}")]
-    Duplicate(String),
-    /// A declared dependency is not present in the registry.
-    #[error("missing dependency '{dep}' required by '{component}'")]
-    MissingDependency {
-        /// The component that declared the dependency.
-        component: String,
-        /// The dependency name that could not be resolved.
-        dep: String,
-    },
-    /// The declared dependencies form a cycle and cannot be ordered.
-    #[error("dependency cycle detected involving '{0}'")]
-    DependencyCycle(String),
-    /// The named component is not registered.
-    #[error("unknown component: {0}")]
-    UnknownComponent(String),
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Tunables for a scan/render.
+#[derive(Debug, Clone, Default)]
+pub struct Options {
+    /// Use apparent size (file length) instead of allocated blocks.
+    pub apparent: bool,
+    /// Maximum directory depth to descend (0 = unlimited).
+    pub max_depth: usize,
+    /// Hide entries smaller than this many bytes.
+    pub min_size: u64,
+    /// Keep only the N largest children per directory.
+    pub top: Option<usize>,
+    /// Sort smallest-first instead of largest-first.
+    pub reverse: bool,
 }
 
-/// Result alias for component operations.
-pub type ComponentResult<T> = Result<T, ComponentError>;
-
-/// The lifecycle contract every SigmaOS component fulfils.
-///
-/// Depending on this trait (rather than a concrete type) is what lets the hub
-/// and other components treat any component polymorphically — interface
-/// segregation + dependency inversion in one place.
-pub trait ComponentLifecycle {
-    /// Initialise the component. Returns `Ok(())` once ready.
-    fn init(&mut self) -> ComponentResult<()>;
-    /// Run the component's primary operation.
-    fn run(&self) -> ComponentResult<()>;
-    /// Release resources. Must be idempotent and safe to call when not ready.
-    fn shutdown(&mut self) -> ComponentResult<()>;
-    /// Whether the component has completed [`ComponentLifecycle::init`].
-    fn is_ready(&self) -> bool;
+/// One filesystem node in the usage tree.
+#[derive(Debug, Clone)]
+pub struct Node {
+    /// Display name (file name or the root path as given).
+    pub name: String,
+    /// Absolute-ish path as scanned.
+    pub path: PathBuf,
+    /// Total bytes (self + descendants).
+    pub size: u64,
+    /// Direct children, largest first (or smallest if `reverse`).
+    pub children: Vec<Node>,
 }
 
-/// A handle to an initialised component instance.
-#[derive(Debug, Default, Clone)]
-pub struct Component {
-    initialised: bool,
-}
-
-impl Component {
-    /// Create a new, uninitialised component handle.
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-impl ComponentLifecycle for Component {
-    fn init(&mut self) -> ComponentResult<()> {
-        self.initialised = true;
-        Ok(())
-    }
-
-    fn run(&self) -> ComponentResult<()> {
-        if !self.initialised {
-            return Err(ComponentError::Unsupported("not initialised"));
-        }
-        Ok(())
-    }
-
-    fn shutdown(&mut self) -> ComponentResult<()> {
-        self.initialised = false;
-        Ok(())
-    }
-
-    fn is_ready(&self) -> bool {
-        self.initialised
-    }
-}
-
-/// Owns a set of [`ComponentLifecycle`] implementations and drives them in
-/// dependency order.
-///
-/// The registry only ever sees trait objects (`Box<dyn ComponentLifecycle>`),
-/// so any component — including components from other repositories — can be
-/// composed without the registry knowing their concrete types (dependency
-/// inversion). `init_all` topologically sorts by declared dependencies and
-/// `shutdown_all` tears down in reverse order; both fail fast on missing
-/// dependencies or cycles rather than booting a half-wired system.
-#[derive(Default)]
-pub struct ComponentRegistry {
-    /// name -> component instance
-    components: std::collections::BTreeMap<String, Box<dyn ComponentLifecycle>>,
-    /// name -> names this component declared it depends on
-    dependencies: std::collections::BTreeMap<String, Vec<String>>,
-}
-
-impl ComponentRegistry {
-    /// Create an empty registry.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Register `component` under `name`.
-    ///
-    /// `depends_on` lists the *names* of other components that must be
-    /// initialised first. Dependencies may be registered after this call —
-    /// ordering is resolved lazily by [`ComponentRegistry::init_all`].
-    pub fn register(
-        &mut self,
-        name: impl Into<String>,
-        depends_on: &[&str],
-        component: impl ComponentLifecycle + 'static,
-    ) -> ComponentResult<()> {
-        let name = name.into();
-        if self.components.contains_key(&name) {
-            return Err(ComponentError::Duplicate(name));
-        }
-        self.dependencies.insert(
-            name.clone(),
-            depends_on.iter().map(|d| (*d).to_string()).collect(),
-        );
-        self.components.insert(name, Box::new(component));
-        Ok(())
-    }
-
-    /// Borrow a registered component by name.
-    pub fn get(&self, name: &str) -> Option<&dyn ComponentLifecycle> {
-        self.components.get(name).map(|c| c.as_ref())
-    }
-
-    /// Number of registered components.
-    pub fn len(&self) -> usize {
-        self.components.len()
-    }
-
-    /// Whether the registry is empty.
-    pub fn is_empty(&self) -> bool {
-        self.components.is_empty()
-    }
-
-    /// Compute dependency-safe init order via DFS with cycle detection.
-    fn init_order(&self) -> ComponentResult<Vec<String>> {
-        let mut order = Vec::with_capacity(self.components.len());
-        let mut state: std::collections::BTreeMap<&str, u8> =
-            std::collections::BTreeMap::new(); // 0=unvisited 1=in-stack 2=done
-
-        fn visit<'a>(
-            name: &'a str,
-            deps: &'a std::collections::BTreeMap<String, Vec<String>>,
-            state: &mut std::collections::BTreeMap<&'a str, u8>,
-            order: &mut Vec<String>,
-        ) -> ComponentResult<()> {
-            match state.get(name).copied().unwrap_or(0) {
-                2 => return Ok(()),
-                1 => return Err(ComponentError::DependencyCycle(name.to_string())),
-                _ => {}
+/// Size of one filesystem entry: blocks*512 (du semantics) or len.
+fn entry_size(meta: &fs::Metadata, apparent: bool) -> u64 {
+    if apparent {
+        meta.len()
+    } else {
+        // st_blocks is 512-byte units on Linux; fall back to len.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let blocks = meta.blocks();
+            if blocks > 0 {
+                return blocks.saturating_mul(512);
             }
-            state.insert(name, 1);
-            if let Some(list) = deps.get(name) {
-                for dep in list {
-                    if !deps.contains_key(dep) {
-                        return Err(ComponentError::MissingDependency {
-                            component: name.to_string(),
-                            dep: dep.clone(),
-                        });
+        }
+        meta.len()
+    }
+}
+
+/// Scan `path` into a usage tree. Missing/unreadable roots error;
+/// unreadable children are skipped silently (like `du`).
+pub fn scan(path: &Path, opts: &Options) -> io::Result<Node> {
+    let meta = fs::metadata(path)?;
+    scan_node(path, &meta, opts, 0)
+}
+
+fn scan_node(path: &Path, meta: &fs::Metadata, opts: &Options, depth: usize) -> io::Result<Node> {
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    let mut node = Node {
+        name,
+        path: path.to_path_buf(),
+        size: 0,
+        children: Vec::new(),
+    };
+
+    if meta.is_dir() {
+        // Dir itself occupies a block.
+        node.size = entry_size(meta, opts.apparent);
+        let descend = opts.max_depth == 0 || depth < opts.max_depth;
+        if descend {
+            if let Ok(rd) = fs::read_dir(path) {
+                for entry in rd.flatten() {
+                    // Never follow symlinks — use symlink_metadata.
+                    let Ok(em) = fs::symlink_metadata(entry.path()) else {
+                        continue;
+                    };
+                    // Symlinks are leaves: count the link itself, never follow.
+                    if em.file_type().is_symlink() {
+                        let link = Node {
+                            name: entry.file_name().to_string_lossy().into_owned(),
+                            path: entry.path(),
+                            size: entry_size(&em, opts.apparent),
+                            children: Vec::new(),
+                        };
+                        node.size = node.size.saturating_add(link.size);
+                        node.children.push(link);
+                        continue;
                     }
-                    visit(dep, deps, state, order)?;
+                    if let Ok(child) = scan_node(&entry.path(), &em, opts, depth + 1) {
+                        node.size = node.size.saturating_add(child.size);
+                        node.children.push(child);
+                    }
                 }
             }
-            state.insert(name, 2);
-            order.push(name.to_string());
-            Ok(())
         }
-
-        for name in self.components.keys() {
-            visit(name, &self.dependencies, &mut state, &mut order)?;
-        }
-        Ok(order)
+    } else {
+        node.size = entry_size(meta, opts.apparent);
     }
 
-    /// Initialise every component in dependency order.
-    ///
-    /// Fails fast: if any component fails to init, already-initialised
-    /// components are shut down (reverse order) before the error returns,
-    /// so the registry never reports a half-ready fleet.
-    pub fn init_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut done = 0usize;
-        for name in &order {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.init() {
-                    // Roll back what we started, newest first.
-                    for prev in order[..done].iter().rev() {
-                        if let Some(p) = self.components.get_mut(prev) {
-                            let _ = p.shutdown();
-                        }
-                    }
+    sort_children(&mut node.children, opts);
+    if let Some(n) = opts.top {
+        node.children.truncate(n);
+    }
+    Ok(node)
+}
+
+fn sort_children(children: &mut [Node], opts: &Options) {
+    if opts.reverse {
+        children.sort_by_key(|c| c.size);
+    } else {
+        children.sort_by_key(|c| std::cmp::Reverse(c.size));
+    }
+}
+
+/// Scan several roots (like `dust dir1 dir2`).
+pub fn scan_forest(paths: &[PathBuf], opts: &Options) -> io::Result<Vec<Node>> {
+    let mut out = Vec::new();
+    for p in paths {
+        match scan(p, opts) {
+            Ok(n) => out.push(n),
+            Err(e) => {
+                // Report per-root failures on stderr-like channel: keep the
+                // error visible by returning it only if ALL roots fail.
+                if out.is_empty() && paths.len() == 1 {
                     return Err(e);
                 }
-                done += 1;
+                eprintln!("dust: {}: {e}", p.display());
             }
         }
-        Ok(())
     }
+    if out.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "no readable paths"));
+    }
+    Ok(out)
+}
 
-    /// Shut down every component in reverse dependency order.
-    ///
-    /// Individual shutdown failures are collected and reported as
-    /// [`ComponentError::Unsupported`]; shutdown is best-effort because a
-    /// component may already be partially torn down.
-    pub fn shutdown_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut first_err = None;
-        for name in order.iter().rev() {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.shutdown() {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
+/// Human-readable byte size (`1.5 MiB`, dust-style).
+pub fn human(bytes: u64) -> String {
+    const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut v = bytes as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    format!("{v:.1} {}", UNITS[u])
+}
+
+/// Percentage of `part` within `total`, 0.0–100.0.
+pub fn percent(part: u64, total: u64) -> f64 {
+    if total == 0 {
+        0.0
+    } else {
+        part as f64 * 100.0 / total as f64
+    }
+}
+
+/// Total size across a forest.
+pub fn forest_total(nodes: &[Node]) -> u64 {
+    nodes.iter().map(|n| n.size).sum()
+}
+
+/// Render the forest as dust-style text tree.
+///
+/// Format per line: `{size:>9} {tree} {name} ({pct}%)` where tree glyphs
+/// are `├──`/`└──`/`│   `/`    `. The last line is the grand total.
+pub fn render(nodes: &[Node], min_size: u64) -> String {
+    let total = forest_total(nodes);
+    let mut out = String::new();
+    for (i, node) in nodes.iter().enumerate() {
+        let last_root = i + 1 == nodes.len();
+        render_node(node, total, min_size, "", last_root, true, &mut out);
+    }
+    if nodes.len() > 1 {
+        out.push_str(&format!("{:>9} {}\n", human(total), "(total)"));
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_node(
+    node: &Node,
+    total: u64,
+    min_size: u64,
+    prefix: &str,
+    is_last: bool,
+    is_root: bool,
+    out: &mut String,
+) {
+    if !is_root && node.size < min_size {
+        return;
+    }
+    let connector = if is_root {
+        ""
+    } else if is_last {
+        "└── "
+    } else {
+        "├── "
+    };
+    let pct = percent(node.size, total);
+    out.push_str(&format!(
+        "{:>9} {}{}{} ({:.1}%)\n",
+        human(node.size),
+        prefix,
+        connector,
+        node.name,
+        pct
+    ));
+
+    let child_prefix = if is_root {
+        prefix.to_string()
+    } else if is_last {
+        format!("{prefix}    ")
+    } else {
+        format!("{prefix}│   ")
+    };
+    let visible: Vec<&Node> = node
+        .children
+        .iter()
+        .filter(|c| c.size >= min_size)
+        .collect();
+    for (i, child) in visible.iter().enumerate() {
+        render_node(
+            child,
+            total,
+            min_size,
+            &child_prefix,
+            i + 1 == visible.len(),
+            false,
+            out,
+        );
+    }
+}
+
+/// JSON representation of a forest (for `--json`).
+pub fn to_json(nodes: &[Node]) -> String {
+    fn node_json(n: &Node, out: &mut String) {
+        out.push_str("{\"name\":");
+        out.push_str(&serde_json_str(&n.name));
+        out.push_str(",\"path\":");
+        out.push_str(&serde_json_str(&n.path.display().to_string()));
+        out.push_str(&format!(",\"size\":{}", n.size));
+        out.push_str(",\"children\":[");
+        for (i, c) in n.children.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
             }
+            node_json(c, out);
         }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
+        out.push_str("]}");
+    }
+    let mut s = String::from("[");
+    for (i, n) in nodes.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        node_json(n, &mut s);
+    }
+    s.push(']');
+    s
+}
+
+fn serde_json_str(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
         }
     }
+    out.push('"');
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // Arrange-Act-Assert
     #[test]
-    fn init_marks_component_ready() {
-        // Arrange
-        let mut c = Component::new();
-        assert!(!c.is_ready());
-
-        // Act
-        c.init().unwrap();
-
-        // Assert
-        assert!(c.is_ready());
+    fn human_sizes() {
+        assert_eq!(human(0), "0 B");
+        assert_eq!(human(512), "512 B");
+        assert_eq!(human(2048), "2.0 KiB");
+        assert_eq!(human(5 * 1024 * 1024), "5.0 MiB");
+        assert_eq!(human(3 * 1024 * 1024 * 1024), "3.0 GiB");
     }
 
     #[test]
-    fn run_requires_init() {
-        // Arrange
-        let c = Component::new();
-
-        // Act
-        let res = c.run();
-
-        // Assert
-        assert!(res.is_err());
+    fn percent_math() {
+        assert_eq!(percent(50, 200), 25.0);
+        assert_eq!(percent(1, 0), 0.0);
     }
 
     #[test]
-    fn shutdown_resets_readiness() {
-        // Arrange
-        let mut c = Component::new();
-        c.init().unwrap();
-        assert!(c.is_ready());
-
-        // Act
-        c.shutdown().unwrap();
-
-        // Assert
-        assert!(!c.is_ready());
-        assert!(c.run().is_err());
-    }
-
-    // Polymorphism: any ComponentLifecycle can be driven through the trait.
-    #[test]
-    fn lifecycle_works_through_trait_object() {
-        // Arrange
-        let mut c: Box<dyn ComponentLifecycle> = Box::new(Component::new());
-
-        // Act + Assert
-        assert!(!c.is_ready());
-        c.init().unwrap();
-        assert!(c.is_ready());
-        c.run().unwrap();
-        c.shutdown().unwrap();
-        assert!(!c.is_ready());
-    }
-
-    // ── ComponentRegistry ────────────────────────────────────────────────────
-
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    /// Test double that records lifecycle calls into a shared log.
-    struct RecordingComponent {
-        log: Rc<RefCell<Vec<String>>>,
-        tag: &'static str,
-        fail_init: bool,
-    }
-
-    impl RecordingComponent {
-        fn new(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: false }
-        }
-        fn failing(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: true }
-        }
-    }
-
-    impl ComponentLifecycle for RecordingComponent {
-        fn init(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("init:{}", self.tag));
-            if self.fail_init {
-                return Err(ComponentError::Unsupported("forced init failure"));
-            }
-            Ok(())
-        }
-        fn run(&self) -> ComponentResult<()> {
-            Ok(())
-        }
-        fn shutdown(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("shutdown:{}", self.tag));
-            Ok(())
-        }
-        fn is_ready(&self) -> bool {
-            true
-        }
-    }
-
-    #[test]
-    fn registry_inits_in_dependency_order() {
-        // Arrange — consumer registered BEFORE its dependency to prove
-        // ordering comes from declarations, not registration sequence.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("consumer", &["provider"], RecordingComponent::new("consumer", &log)).unwrap();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
-
-        // Act
-        reg.init_all().unwrap();
-
-        // Assert
-        assert_eq!(
-            *log.borrow(),
-            vec!["init:provider".to_string(), "init:consumer".to_string()]
-        );
-    }
-
-    #[test]
-    fn registry_shutdown_runs_in_reverse_order() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("a", &[], RecordingComponent::new("a", &log)).unwrap();
-        reg.register("b", &["a"], RecordingComponent::new("b", &log)).unwrap();
-        reg.init_all().unwrap();
-        log.borrow_mut().clear();
-
-        // Act
-        reg.shutdown_all().unwrap();
-
-        // Assert — b depends on a, so b shuts down first
-        assert_eq!(
-            *log.borrow(),
-            vec!["shutdown:b".to_string(), "shutdown:a".to_string()]
-        );
-    }
-
-    #[test]
-    fn registry_rejects_missing_dependency() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("app", &["ghost"], RecordingComponent::new("app", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::MissingDependency { .. })));
-    }
-
-    #[test]
-    fn registry_rejects_dependency_cycle() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("x", &["y"], RecordingComponent::new("x", &log)).unwrap();
-        reg.register("y", &["x"], RecordingComponent::new("y", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::DependencyCycle(_))));
-    }
-
-    #[test]
-    fn registry_rejects_duplicate_names() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("dup", &[], RecordingComponent::new("dup", &log)).unwrap();
-
-        // Act
-        let res = reg.register("dup", &[], RecordingComponent::new("dup2", &log));
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::Duplicate(_))));
-    }
-
-    #[test]
-    fn registry_rolls_back_partial_init_on_failure() {
-        // Arrange — provider inits fine, consumer fails: provider must be
-        // shut down so the fleet is not left half-ready.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
-        reg.register("consumer", &["provider"], RecordingComponent::failing("consumer", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(res.is_err());
-        assert_eq!(
-            *log.borrow(),
-            vec![
-                "init:provider".to_string(),
-                "init:consumer".to_string(),
-                "shutdown:provider".to_string(),
-            ]
-        );
+    fn forest_total_and_json() {
+        let n = Node {
+            name: "x".into(),
+            path: PathBuf::from("/x"),
+            size: 10,
+            children: vec![Node {
+                name: "y".into(),
+                path: PathBuf::from("/x/y"),
+                size: 4,
+                children: vec![],
+            }],
+        };
+        assert_eq!(forest_total(std::slice::from_ref(&n)), 10);
+        let j = to_json(&[n]);
+        assert!(j.contains("\"size\":10"));
+        assert!(j.contains("\"name\":\"y\""));
     }
 }

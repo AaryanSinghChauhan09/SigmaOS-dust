@@ -1,18 +1,18 @@
 [package]
-name = "dust"
+name = "sigmaos-dust"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.75"
 authors = ["SigmaOS Contributors"]
 description = "SigmaOS component: dust"
-repository = "https://github.com/AaryanSinghChauhan09/dust"
+repository = "https://github.com/AaryanSinghChauhan09/SigmaOS-dust"
 license = "GPL-3.0-or-later"
 keywords = ["sigmaos", "os", "systems"]
 categories = ["os"]
 publish = false
 
 [lib]
-name = "dust_lib"
+name = "sigmaos_dust_lib"
 path = "src/lib.rs"
 crate-type = ["rlib"]
 
@@ -30,3 +30,7 @@ default = []
 opt-level = 3
 lto = true
 codegen-units = 1
+
+[[bin]]
+name = "sigmaos-dust"
+path = "src/main.rs"
