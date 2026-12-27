@@ -4,7 +4,7 @@ tier = 2
 stability = "beta"
 language = "rust"
 license = "GPL-3.0-or-later"
-description = "SigmaOS dust component"
+description = "Disk usage analyzer — reclaimable-space treemap report answering "where did my disk go""
 upstream = []
 
 [contract]
