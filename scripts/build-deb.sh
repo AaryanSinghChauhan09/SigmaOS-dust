@@ -89,7 +89,7 @@ Section: utils
 Priority: optional
 Depends: libc6
 Description: Disk usage analyzer — reclaimable-space treemap report answering where did my disk go
- Disk usage analyzer — reclaimable-space treemap report answering where did my disk go
+ SigmaOS component: Disk usage analyzer — reclaimable-space treemap report answering where did my disk go
 CTL
 
 PKG_DESC="$(sed -n 's/^Description: //p' "${STAGE}/DEBIAN/control" | head -1)"
