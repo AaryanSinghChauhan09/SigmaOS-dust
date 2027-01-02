@@ -1,6 +1,7 @@
 ## SigmaOS-dust
 
 - [Home](Home.md)
+- [Development-Plan](Development-Plan.md) — SigmaOS-dust — Development Plan
 - [dust_Wiki](dust_Wiki.md) — SigmaOS-dust Component Wiki
 
 ## Fleet
