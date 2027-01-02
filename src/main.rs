@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! sigmaos-dust — disk usage analyzer CLI.
 
 use std::path::PathBuf;
